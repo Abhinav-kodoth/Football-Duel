@@ -3,4 +3,5 @@ A two-player football card duel game. Pick a stat, higher value wins the opponen
 
 ## Run
 npm test
+
 node src/simulate.js
