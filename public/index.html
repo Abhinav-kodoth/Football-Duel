@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Football Duel</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 720px; margin: 2rem auto; padding: 0 1rem; }
+    button { padding: .5rem 1rem; margin: .25rem; cursor: pointer; }
+    input { padding: .5rem; width: 6rem; text-transform: uppercase; }
+    .cards { display: flex; gap: 1rem; margin: 1rem 0; }
+    .card { flex: 1; border: 2px solid #888; border-radius: 8px; padding: .75rem; min-height: 12rem; }
+    .card h3 { margin: 0 0 .5rem; font-size: .9rem; color: #666; }
+    .card .hidden { font-size: 4rem; text-align: center; color: #aaa; }
+    .row { display: flex; justify-content: space-between; }
+    .row.picked { font-weight: bold; background: #ffe9a8; }
+    .code { font-size: 2rem; letter-spacing: .3rem; font-weight: bold; }
+    #error { color: #c00; min-height: 1.5rem; }
+    #log { color: #444; }
+  </style>
+</head>
+<body>
+  <h1>Football Duel</h1>
+
+  <section id="lobby">
+    <button id="create">Create room</button>
+    <p>or join a friend:
+      <input id="code" maxlength="4" placeholder="CODE" autocomplete="off">
+      <button id="join">Join</button>
+    </p>
+  </section>
+
+  <section id="game" hidden>
+    <p>Room <span class="code" id="roomCode"></span></p>
+    <p id="status"></p>
+    <div class="cards">
+      <div class="card" id="mine"></div>
+      <div class="card" id="theirs"></div>
+    </div>
+    <div id="controls"></div>
+    <ul id="log"></ul>
+  </section>
+
+  <p id="error" role="alert"></p>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script>
+    const socket = io();
+    const $ = (id) => document.getElementById(id);
+    const STATS = ['pace', 'shooting', 'passing', 'dribbling', 'defending', 'physical'];
+
+    let view = null;     // latest view from the server (only what I may see)
+    let pending = null;  // next view, applied when I press Continue
+    let over = false;
+
+    const send = (event, payload) => new Promise((resolve) => socket.emit(event, payload, resolve));
+    const showError = (msg) => { $('error').textContent = msg || ''; };
+    const el = (tag, text, cls) => {
+      const e = document.createElement(tag);
+      if (text != null) e.textContent = text;   // textContent, never innerHTML: names are data
+      if (cls) e.className = cls;
+      return e;
+    };
+
+    function renderCard(box, label, card, picked) {
+      box.replaceChildren(el('h3', label));
+      if (!card) { box.append(el('div', '?', 'hidden')); return; }
+      box.append(el('strong', `${card.name} (${card.overall})`));
+      box.append(el('div', `${card.club ?? ''} · ${card.position ?? ''}`));
+      for (const s of STATS) {
+        const row = el('div', null, s === picked ? 'row picked' : 'row');
+        row.append(el('span', s), el('span', card.stats[s]));
+        box.append(row);
+      }
+    }
+
+    function renderTurn() {
+      const myTurn = view.turn === view.you;
+      $('status').textContent =
+        `Round ${view.round + 1}/${view.maxRounds} · your cards: ${view.counts.you} · opponent: ${view.counts.opponent} · ` +
+        (myTurn ? 'YOUR TURN: pick a stat' : "Opponent's turn");
+      renderCard($('mine'), 'Your card', view.myCard);
+      renderCard($('theirs'), "Opponent's card", null);
+      $('controls').replaceChildren();
+      if (myTurn) {
+        for (const s of STATS) {
+          const b = el('button', s);
+          b.onclick = async () => {
+            showError();
+            const res = await send('play_stat', { stat: s });
+            if (!res.ok) showError(res.error);
+          };
+          $('controls').append(b);
+        }
+      }
+    }
+
+    function enterGame(code) {
+      $('lobby').hidden = true;
+      $('game').hidden = false;
+      $('roomCode').textContent = code;
+    }
+
+    $('create').onclick = async () => {
+      showError();
+      const res = await send('create_room');
+      if (!res.ok) return showError(res.error);
+      enterGame(res.code);
+      $('status').textContent = 'Waiting for an opponent. Share the code above.';
+    };
+
+    $('join').onclick = async () => {
+      showError();
+      const res = await send('join_room', { code: $('code').value });
+      if (!res.ok) return showError(res.error);
+      enterGame(res.code);
+    };
+
+    socket.on('game_started', (v) => { view = v; over = false; renderTurn(); });
+
+    socket.on('round_result', ({ result, winner, view: next }) => {
+      const me = next.you;
+      const opp = me === 'A' ? 'B' : 'A';
+      renderCard($('mine'), 'Your card', result.cards[me], result.stat);
+      renderCard($('theirs'), "Opponent's card", result.cards[opp], result.stat);
+
+      const outcome = result.winner === null ? 'Tie' : result.winner === me ? 'You win the card' : 'You lose the card';
+      const line = `R${result.round}: ${result.stat} ${result.values[me]} vs ${result.values[opp]} → ${outcome}`;
+      $('log').prepend(el('li', line));
+
+      pending = next;
+      over = winner !== null;
+      $('controls').replaceChildren();
+
+      if (over) {
+        $('status').textContent = winner === 'draw' ? 'Game over: draw' : winner === me ? 'Game over: YOU WIN 🏆' : 'Game over: you lose';
+      } else {
+        $('status').textContent = line;
+        const b = el('button', 'Continue');
+        b.onclick = () => { view = pending; renderTurn(); };
+        $('controls').append(b);
+      }
+    });
+
+    socket.on('opponent_left', () => {
+      over = true;
+      $('controls').replaceChildren();
+      $('status').textContent = 'Opponent left the game.';
+    });
+  </script>
+</body>
+</html>
