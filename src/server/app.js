@@ -3,8 +3,10 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { Server } from 'socket.io';
 import { RoomManager, GameError } from './rooms.js';
+import { newToken, isValidToken } from './session.js';
 
 export function createServer(options) {
+  const graceMs = options.graceMs ?? 30_000; // how long a dropped player has to come back
   const rooms = new RoomManager(options);
 
   const app = express();
@@ -13,8 +15,9 @@ export function createServer(options) {
   const httpServer = http.createServer(app);
   const io = new Server(httpServer);
 
-  // Runs a handler and sends the outcome back through the client's callback.
-  // GameErrors are shown to the player; anything else is logged and hidden.
+  const connections = new Map(); // playerId -> Set of that player's live socket ids
+  const timers = new Map();      // playerId -> pending "give up waiting" timer
+
   const reply = (ack, fn) => {
     const send = typeof ack === 'function' ? ack : () => {};
     try {
@@ -26,42 +29,100 @@ export function createServer(options) {
     }
   };
 
+  // The grace period ran out: the player is not coming back.
+  const giveUp = (playerId) => {
+    timers.delete(playerId);
+    const left = rooms.leave(playerId);
+    if (left?.opponentId) io.to(left.opponentId).emit('opponent_left');
+  };
+
+  // Runs once per connection attempt, before the 'connection' event.
+  // Decides WHO this is, using the token the browser presented.
+  io.use((socket, next) => {
+    const offered = socket.handshake.auth?.token;
+    socket.data.playerId = isValidToken(offered) ? offered : newToken();
+    next();
+  });
+
   io.on('connection', (socket) => {
+    const playerId = socket.data.playerId;
+
+    // Each player gets a private channel named after their token (not their socket).
+    // A new socket for the same player simply joins the same channel again.
+    socket.join(playerId);
+    socket.emit('session', { token: playerId });
+
+    if (!connections.has(playerId)) connections.set(playerId, new Set());
+    connections.get(playerId).add(socket.id);
+
+    // Back before the grace period ended? Cancel the countdown.
+    clearTimeout(timers.get(playerId));
+    timers.delete(playerId);
+
+    // Tell the browser where it stands: its room, or null. The client always syncs to this.
+    const room = rooms.reconnect(playerId);
+    socket.emit('resume', room ? { ...rooms.resumeFor(room, playerId), graceMs } : null);
+    if (room) {
+      const opponent = rooms.opponentOf(room, playerId);
+      if (opponent) io.to(opponent).emit('opponent_status', { connected: true });
+    }
+
     socket.on('create_room', (_payload, ack) =>
       reply(ack, () => {
-        const room = rooms.createRoom(socket.id);
-        return { code: room.code, seat: 'A' };
+        const created = rooms.createRoom(playerId);
+        return { code: created.code, seat: 'A' };
       }));
 
     socket.on('join_room', (payload, ack) =>
       reply(ack, () => {
-        const room = rooms.joinRoom(payload?.code, socket.id);
-        // Each socket id is its own private channel, so this reaches exactly one player
+        const joined = rooms.joinRoom(payload?.code, playerId);
         for (const seat of ['A', 'B']) {
-          io.to(room.players[seat]).emit('game_started', rooms.viewFor(room, seat));
+          io.to(joined.players[seat]).emit('game_started', rooms.viewFor(joined, seat));
         }
-        return { code: room.code, seat: 'B' };
+        return { code: joined.code, seat: 'B' };
       }));
 
     socket.on('play_stat', (payload, ack) =>
       reply(ack, () => {
-        const { room, result, winner } = rooms.play(socket.id, payload?.stat);
-        // result holds both cards: that's the reveal. The view is personalised per player.
+        const { room: played, result, winner } = rooms.play(playerId, payload?.stat);
         for (const seat of ['A', 'B']) {
-          io.to(room.players[seat]).emit('round_result', {
+          io.to(played.players[seat]).emit('round_result', {
             result,
             winner,
-            view: rooms.viewFor(room, seat),
+            view: rooms.viewFor(played, seat),
           });
         }
         return {};
       }));
 
+    // Deliberately leaving is different from a dropped connection: no grace period.
+    socket.on('leave_room', (_payload, ack) =>
+      reply(ack, () => {
+        const left = rooms.leave(playerId);
+        if (left?.opponentId) io.to(left.opponentId).emit('opponent_left');
+        return {};
+      }));
+
     socket.on('disconnect', () => {
-      const left = rooms.leave(socket.id);
-      if (left?.opponentId) io.to(left.opponentId).emit('opponent_left');
+      // The player may have other tabs/sockets open. Only react when the last one closes.
+      const live = connections.get(playerId);
+      live.delete(socket.id);
+      if (live.size > 0) return;
+      connections.delete(playerId);
+
+      const info = rooms.disconnect(playerId);
+      if (!info || info.removed) return;
+      if (info.opponentId) io.to(info.opponentId).emit('opponent_status', { connected: false, graceMs });
+      timers.set(playerId, setTimeout(() => giveUp(playerId), graceMs));
     });
   });
 
-  return { httpServer, io, rooms };
+  const close = () =>
+    new Promise((resolve) => {
+      timers.forEach(clearTimeout);
+      timers.clear();
+      io.close(resolve);
+    });
+
+  return { httpServer, io, rooms, close };
 }

@@ -15,6 +15,7 @@
     .row { display: flex; justify-content: space-between; }
     .row.picked { font-weight: bold; background: #ffe9a8; }
     .code { font-size: 2rem; letter-spacing: .3rem; font-weight: bold; }
+    #banner { color: #a60; font-weight: bold; min-height: 1.5rem; }
     #error { color: #c00; min-height: 1.5rem; }
     #log { color: #444; }
   </style>
@@ -31,8 +32,9 @@
   </section>
 
   <section id="game" hidden>
-    <p>Room <span class="code" id="roomCode"></span></p>
+    <p>Room <span class="code" id="roomCode"></span> <button id="leave">Leave room</button></p>
     <p id="status"></p>
+    <p id="banner" role="status"></p>
     <div class="cards">
       <div class="card" id="mine"></div>
       <div class="card" id="theirs"></div>
@@ -45,14 +47,27 @@
 
   <script src="/socket.io/socket.io.js"></script>
   <script>
-    const socket = io();
-    const $ = (id) => document.getElementById(id);
+    // ---------- identity ----------
+    // The token is who I am. It lives in sessionStorage: it survives a refresh of THIS tab,
+    // but a new tab gets a new identity (handy for testing two players on one computer).
+    const loadToken = () => { try { return sessionStorage.getItem('token') || undefined; } catch { return undefined; } };
+    const saveToken = (t) => { try { sessionStorage.setItem('token', t); } catch { /* storage blocked */ } };
+
+    // auth is a function so the token is read again on every (re)connect
+    const socket = io({ auth: (cb) => cb({ token: loadToken() }) });
+
+    // ---------- what this page remembers ----------
     const STATS = ['pace', 'shooting', 'passing', 'dribbling', 'defending', 'physical'];
+    let mode = 'lobby';   // lobby | waiting | turn | reveal | over | ended
+    let view = null;      // the server's latest view for me (only what I may see)
+    let pending = null;   // next view, applied when I press Continue
+    let online = false;   // is my socket connected right now?
+    let oppAway = false;  // is my opponent disconnected?
+    let awayMs = 0;       // how long the server waits for them
+    let loggedRound = 0;  // avoids logging the same round twice after a reconnect
 
-    let view = null;     // latest view from the server (only what I may see)
-    let pending = null;  // next view, applied when I press Continue
-    let over = false;
-
+    // ---------- helpers ----------
+    const $ = (id) => document.getElementById(id);
     const send = (event, payload) => new Promise((resolve) => socket.emit(event, payload, resolve));
     const showError = (msg) => { $('error').textContent = msg || ''; };
     const el = (tag, text, cls) => {
@@ -62,6 +77,7 @@
       return e;
     };
 
+    // ---------- drawing ----------
     function renderCard(box, label, card, picked) {
       box.replaceChildren(el('h3', label));
       if (!card) { box.append(el('div', '?', 'hidden')); return; }
@@ -74,15 +90,17 @@
       }
     }
 
-    function renderTurn() {
-      const myTurn = view.turn === view.you;
-      $('status').textContent =
-        `Round ${view.round + 1}/${view.maxRounds} · your cards: ${view.counts.you} · opponent: ${view.counts.opponent} · ` +
-        (myTurn ? 'YOUR TURN: pick a stat' : "Opponent's turn");
-      renderCard($('mine'), 'Your card', view.myCard);
-      renderCard($('theirs'), "Opponent's card", null);
-      $('controls').replaceChildren();
-      if (myTurn) {
+    // Buttons + banner are a function of (mode, view, online, oppAway)
+    function drawControls() {
+      const box = $('controls');
+      box.replaceChildren();
+
+      if (mode === 'reveal') {
+        const b = el('button', 'Continue');
+        b.onclick = () => { view = pending; renderTurn(); };
+        box.append(b);
+      }
+      if (mode === 'turn' && view.turn === view.you && online && !oppAway) {
         for (const s of STATS) {
           const b = el('button', s);
           b.onclick = async () => {
@@ -90,9 +108,58 @@
             const res = await send('play_stat', { stat: s });
             if (!res.ok) showError(res.error);
           };
-          $('controls').append(b);
+          box.append(b);
         }
       }
+
+      $('banner').textContent =
+        !online ? 'Connection lost. Reconnecting…'
+        : oppAway && (mode === 'turn' || mode === 'reveal')
+          ? `Opponent disconnected. Waiting up to ${Math.round(awayMs / 1000)}s for them to return…`
+        : '';
+    }
+
+    function renderTurn() {
+      mode = 'turn';
+      const myTurn = view.turn === view.you;
+      $('status').textContent =
+        `Round ${view.round + 1}/${view.maxRounds} · your cards: ${view.counts.you} · opponent: ${view.counts.opponent} · ` +
+        (myTurn ? 'YOUR TURN: pick a stat' : "Opponent's turn");
+      renderCard($('mine'), 'Your card', view.myCard);
+      renderCard($('theirs'), "Opponent's card", null);
+      drawControls();
+    }
+
+    // The reveal after a round (also used to restore the screen after a reconnect)
+    function showReveal(result, winner, next) {
+      const me = next.you;
+      const opp = me === 'A' ? 'B' : 'A';
+      renderCard($('mine'), 'Your card', result.cards[me], result.stat);
+      renderCard($('theirs'), "Opponent's card", result.cards[opp], result.stat);
+
+      const outcome = result.winner === null ? 'Tie' : result.winner === me ? 'You win the card' : 'You lose the card';
+      const line = `R${result.round}: ${result.stat} ${result.values[me]} vs ${result.values[opp]} → ${outcome}`;
+      if (result.round !== loggedRound) { $('log').prepend(el('li', line)); loggedRound = result.round; }
+
+      pending = next;
+      if (winner !== null) {
+        mode = 'over';
+        $('status').textContent =
+          winner === 'draw' ? 'Game over: draw' : winner === me ? 'Game over: YOU WIN 🏆' : 'Game over: you lose';
+      } else {
+        mode = 'reveal';
+        $('status').textContent = line;
+      }
+      drawControls();
+    }
+
+    function showLobby() {
+      mode = 'lobby'; view = null; pending = null; oppAway = false; loggedRound = 0;
+      $('lobby').hidden = false;
+      $('game').hidden = true;
+      $('log').replaceChildren();
+      $('banner').textContent = '';
+      showError();
     }
 
     function enterGame(code) {
@@ -101,12 +168,17 @@
       $('roomCode').textContent = code;
     }
 
+    // ---------- things I do ----------
     $('create').onclick = async () => {
       showError();
       const res = await send('create_room');
       if (!res.ok) return showError(res.error);
       enterGame(res.code);
+      mode = 'waiting';
       $('status').textContent = 'Waiting for an opponent. Share the code above.';
+      renderCard($('mine'), 'Your card', null);
+      renderCard($('theirs'), "Opponent's card", null);
+      drawControls();
     };
 
     $('join').onclick = async () => {
@@ -116,36 +188,55 @@
       enterGame(res.code);
     };
 
-    socket.on('game_started', (v) => { view = v; over = false; renderTurn(); });
+    $('leave').onclick = async () => {
+      await send('leave_room');
+      showLobby();
+    };
 
-    socket.on('round_result', ({ result, winner, view: next }) => {
-      const me = next.you;
-      const opp = me === 'A' ? 'B' : 'A';
-      renderCard($('mine'), 'Your card', result.cards[me], result.stat);
-      renderCard($('theirs'), "Opponent's card", result.cards[opp], result.stat);
+    // ---------- things the server tells me ----------
+    socket.on('session', ({ token }) => saveToken(token));
 
-      const outcome = result.winner === null ? 'Tie' : result.winner === me ? 'You win the card' : 'You lose the card';
-      const line = `R${result.round}: ${result.stat} ${result.values[me]} vs ${result.values[opp]} → ${outcome}`;
-      $('log').prepend(el('li', line));
+    socket.on('connect', () => { online = true; drawControls(); });
+    socket.on('disconnect', () => { online = false; if (mode !== 'lobby') drawControls(); });
 
-      pending = next;
-      over = winner !== null;
-      $('controls').replaceChildren();
-
-      if (over) {
-        $('status').textContent = winner === 'draw' ? 'Game over: draw' : winner === me ? 'Game over: YOU WIN 🏆' : 'Game over: you lose';
+    // Sent after EVERY connect (first visit, refresh, or reconnect). The server says where I
+    // stand and the page syncs to it. null means "you are not in any room".
+    socket.on('resume', (d) => {
+      if (!d) { if (mode !== 'lobby') showLobby(); return; }
+      enterGame(d.code);
+      awayMs = d.graceMs;
+      oppAway = d.status === 'playing' && !d.opponentConnected;
+      if (d.status === 'waiting') {
+        mode = 'waiting';
+        $('status').textContent = 'Waiting for an opponent. Share the code above.';
+        renderCard($('mine'), 'Your card', null);
+        renderCard($('theirs'), "Opponent's card", null);
+        drawControls();
+      } else if (d.last) {
+        view = d.view;
+        showReveal(d.last.result, d.last.winner, d.view);
       } else {
-        $('status').textContent = line;
-        const b = el('button', 'Continue');
-        b.onclick = () => { view = pending; renderTurn(); };
-        $('controls').append(b);
+        view = d.view;
+        renderTurn();
       }
     });
 
+    socket.on('game_started', (v) => { view = v; oppAway = false; loggedRound = 0; renderTurn(); });
+
+    socket.on('round_result', ({ result, winner, view: next }) => showReveal(result, winner, next));
+
+    socket.on('opponent_status', ({ connected, graceMs }) => {
+      oppAway = !connected;
+      if (graceMs) awayMs = graceMs;
+      drawControls();
+    });
+
     socket.on('opponent_left', () => {
-      over = true;
-      $('controls').replaceChildren();
+      if (mode === 'over') { $('log').prepend(el('li', 'Opponent left the room.')); return; }
+      mode = 'ended';
+      oppAway = false;
       $('status').textContent = 'Opponent left the game.';
+      drawControls();
     });
   </script>
 </body>

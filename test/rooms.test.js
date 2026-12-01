@@ -11,7 +11,7 @@ const deck = Array.from({ length: 20 }, (_, i) => card(i + 1, 50));
 
 const newManager = () => new RoomManager({ cards: deck, perPlayer: 3, maxRounds: 10 });
 
-// Start a game and replace the random deal with a known one
+// Start a game, then replace the random deal with a known one
 function setup(aHand, bHand) {
   const m = newManager();
   const created = m.createRoom('p1');
@@ -69,6 +69,77 @@ test('leave removes the room and names the opponent to notify', () => {
   const left = m.leave('p1');
   assert.equal(left.opponentId, 'p2');
   assert.equal(m.rooms.size, 0);
-  assert.equal(m.leave('p2'), null); // p2 is no longer in any room
-  m.createRoom('p2'); // and is free to start a new one
+  assert.equal(m.leave('p2'), null);
+  m.createRoom('p2'); // free to start a new one
+});
+
+// ---- reconnection ----
+
+test('a disconnect keeps the room and marks only that seat as away', () => {
+  const { m, room } = setup([card(1, 90), card(2, 1)], [card(3, 10), card(4, 1)]);
+  const info = m.disconnect('p2');
+  assert.deepEqual(info, { removed: false, opponentId: 'p1' });
+  assert.equal(m.rooms.size, 1);
+  assert.deepEqual(room.connected, { A: true, B: false });
+});
+
+test('nobody can play while the opponent is away', () => {
+  const { m } = setup([card(1, 90), card(2, 1)], [card(3, 10), card(4, 1)]);
+  m.disconnect('p2');
+  assert.throws(() => m.play('p1', 'pace'), /Opponent is disconnected/);
+  m.reconnect('p2');
+  assert.equal(m.play('p1', 'pace').result.winner, 'A'); // works again
+});
+
+test('reconnect returns the same room with the game state intact', () => {
+  const { m, room } = setup([card(1, 90), card(2, 1)], [card(3, 10), card(4, 1)]);
+  m.play('p1', 'pace');
+  m.disconnect('p1');
+  const back = m.reconnect('p1');
+  assert.equal(back, room);
+  assert.equal(back.state.round, 1);
+  assert.equal(back.connected.A, true);
+});
+
+test('a stranger has nothing to reconnect to', () => {
+  const m = newManager();
+  assert.equal(m.reconnect('nobody'), null);
+  assert.equal(m.disconnect('nobody'), null);
+});
+
+test('a finished game is removed immediately on disconnect', () => {
+  const { m } = setup([card(1, 90)], [card(2, 10)]);
+  m.play('p1', 'pace');
+  assert.deepEqual(m.disconnect('p2'), { removed: true, opponentId: null });
+  assert.equal(m.rooms.size, 0);
+});
+
+test('a waiting room survives its owner disconnecting (refresh while waiting)', () => {
+  const m = newManager();
+  const room = m.createRoom('p1');
+  assert.deepEqual(m.disconnect('p1'), { removed: false, opponentId: null });
+  assert.equal(m.reconnect('p1'), room);
+});
+
+test('resume info is personal and leaks no opponent cards or tokens', () => {
+  const { m, room } = setup([card(1, 90), card(2, 1)], [card(3, 10), card(4, 1)]);
+  const json = JSON.stringify(m.resumeFor(room, 'p1'));
+  for (const secret of ['P3', 'P4', 'p2']) assert.ok(!json.includes(`"${secret}"`) && !json.includes(`:"${secret}`), `${secret} leaked`);
+  assert.equal(m.resumeFor(room, 'p1').seat, 'A');
+  assert.equal(m.resumeFor(room, 'p2').seat, 'B');
+});
+
+test('resume carries the last round result for the reveal screen', () => {
+  const { m, room } = setup([card(1, 90), card(2, 1)], [card(3, 10), card(4, 1)]);
+  assert.equal(m.resumeFor(room, 'p1').last, null);
+  m.play('p1', 'pace');
+  assert.equal(m.resumeFor(room, 'p2').last.result.round, 1);
+});
+
+test('resume for a waiting room has no view yet', () => {
+  const m = newManager();
+  const room = m.createRoom('p1');
+  const r = m.resumeFor(room, 'p1');
+  assert.equal(r.status, 'waiting');
+  assert.equal(r.view, null);
 });

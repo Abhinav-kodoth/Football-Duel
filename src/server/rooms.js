@@ -15,7 +15,10 @@ export function generateCode(length = 4) {
 export class GameError extends Error {}
 
 const normalize = (code) => String(code ?? '').trim().toUpperCase();
+const otherSeat = (seat) => (seat === 'A' ? 'B' : 'A');
 
+// "playerId" is the player's session token, not a socket id.
+// A socket is just the player's current connection.
 export class RoomManager {
   constructor({ cards, perPlayer = 5, maxRounds = 10, rng = Math.random }) {
     this.cards = cards;
@@ -26,12 +29,31 @@ export class RoomManager {
     this.playerRoom = new Map(); // playerId -> code
   }
 
+  // ---- lookups ----
+  roomOf(playerId) {
+    return this.rooms.get(this.playerRoom.get(playerId)) ?? null;
+  }
+  seatOf(room, playerId) {
+    return room.players.A === playerId ? 'A' : 'B';
+  }
+  opponentOf(room, playerId) {
+    return room.players[otherSeat(this.seatOf(room, playerId))];
+  }
+
+  // ---- lobby ----
   createRoom(playerId) {
     if (this.playerRoom.has(playerId)) throw new GameError('You are already in a room');
     let code;
     do { code = generateCode(); } while (this.rooms.has(code));
 
-    const room = { code, players: { A: playerId, B: null }, state: null, status: 'waiting' };
+    const room = {
+      code,
+      players: { A: playerId, B: null },
+      connected: { A: true, B: false }, // is each seat's player currently online?
+      state: null,
+      status: 'waiting',
+      last: null, // the most recent round result, kept so a returning player can see it
+    };
     this.rooms.set(code, room);
     this.playerRoom.set(playerId, code);
     return room;
@@ -44,24 +66,28 @@ export class RoomManager {
     if (room.players.B) throw new GameError('Room is full');
 
     room.players.B = playerId;
+    room.connected.B = true;
     room.state = createGame(this.cards, this.perPlayer, this.rng, this.maxRounds);
     room.status = 'playing';
     this.playerRoom.set(playerId, room.code);
     return room;
   }
 
+  // ---- gameplay ----
   play(playerId, stat) {
-    const room = this.rooms.get(this.playerRoom.get(playerId));
+    const room = this.roomOf(playerId);
     if (!room) throw new GameError('You are not in a room');
     if (room.status !== 'playing') throw new GameError('Game is not in progress');
+    if (!room.connected.A || !room.connected.B) throw new GameError('Opponent is disconnected');
 
-    const seat = room.players.A === playerId ? 'A' : 'B';
+    const seat = this.seatOf(room, playerId);
     if (room.state.turn !== seat) throw new GameError('Not your turn');
     if (typeof stat !== 'string' || !STATS.includes(stat)) throw new GameError('Unknown stat');
 
     const { state, result } = playRound(room.state, stat);
     room.state = state;
     const winner = getWinner(state); // 'A' | 'B' | 'draw' | null
+    room.last = { result, winner };
     if (winner) room.status = 'finished';
     return { room, result, winner };
   }
@@ -70,7 +96,44 @@ export class RoomManager {
     return viewFor(room.state, seat);
   }
 
-  // Remove the player's room. Returns who to notify, or null.
+  // ---- connection lifecycle ----
+
+  // The player's connection dropped. Keep the room, just mark the seat as away.
+  // (A finished game has nothing to wait for, so it is removed right away.)
+  disconnect(playerId) {
+    const room = this.roomOf(playerId);
+    if (!room) return null;
+    if (room.status === 'finished') {
+      this.leave(playerId);
+      return { removed: true, opponentId: null };
+    }
+    room.connected[this.seatOf(room, playerId)] = false;
+    return { removed: false, opponentId: this.opponentOf(room, playerId) };
+  }
+
+  // The player came back (same token, new socket). Returns their room, or null.
+  reconnect(playerId) {
+    const room = this.roomOf(playerId);
+    if (!room) return null;
+    room.connected[this.seatOf(room, playerId)] = true;
+    return room;
+  }
+
+  // Everything a returning player needs to redraw their screen.
+  // Built per player, like viewFor: no opponent cards, no tokens.
+  resumeFor(room, playerId) {
+    const seat = this.seatOf(room, playerId);
+    return {
+      code: room.code,
+      seat,
+      status: room.status,
+      opponentConnected: room.connected[otherSeat(seat)],
+      view: room.state ? viewFor(room.state, seat) : null,
+      last: room.last,
+    };
+  }
+
+  // Remove the player's room for good. Returns who to notify, or null.
   leave(playerId) {
     const code = this.playerRoom.get(playerId);
     if (!code) return null;
