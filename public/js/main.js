@@ -19,6 +19,8 @@ let online = false;   // is my socket connected right now?
 let oppAway = false;  // is my opponent disconnected?
 let awayMs = 0;       // how long the server waits for them
 let busy = false;     // I tapped a stat and am waiting for the result
+let rematch = { you: false, opponent: false };  // who has asked to play again
+let oppLeft = false;  // my opponent has left the room for good
 let loggedRound = 0;  // avoids logging the same round twice after a reconnect
 
 let revealTimer = null;   // the short delay between "flip starts" and "verdict shown"
@@ -132,7 +134,15 @@ function drawControls() {
   const box = $('controls');
   box.replaceChildren();
   if (mode === 'reveal') box.append(button('Continue', onContinue, 'primary'));
-  if (mode === 'over' || mode === 'ended') box.append(button('Back to lobby', leaveRoom, 'primary'));
+  if (mode === 'over') {
+    if (!oppLeft) {
+      const again = button(rematch.you ? 'Waiting for opponent…' : 'Play again', requestRematch, 'primary');
+      again.disabled = rematch.you;
+      box.append(again);
+    }
+    box.append(button('Back to lobby', leaveRoom, oppLeft ? 'primary' : 'ghost'));
+  }
+  if (mode === 'ended') box.append(button('Back to lobby', leaveRoom, 'primary'));
 
   const pickable = canPick({ mode, view, online, oppAway, busy });
   const mine = $('mine');
@@ -141,11 +151,18 @@ function drawControls() {
 
   drawShare();
 
-  $('banner').textContent =
-    !online ? 'Connection lost. Reconnecting…'
-    : oppAway && (mode === 'turn' || mode === 'reveal')
-      ? `Opponent disconnected. Waiting up to ${Math.round(awayMs / 1000)}s for them to return…`
-    : '';
+  $('banner').textContent = bannerText();
+}
+
+function bannerText() {
+  if (!online) return 'Connection lost. Reconnecting…';
+  if (mode === 'over' && oppLeft) return 'Your opponent left the room.';
+  if (oppAway && (mode === 'turn' || mode === 'reveal' || mode === 'over')) {
+    return `Opponent disconnected. Waiting up to ${Math.round(awayMs / 1000)}s for them to return…`;
+  }
+  if (mode === 'over' && rematch.opponent && !rematch.you) return 'Your opponent wants a rematch!';
+  if (mode === 'over' && rematch.you && !rematch.opponent) return 'Rematch requested. Waiting for your opponent…';
+  return '';
 }
 
 function showEmptyTable() {
@@ -231,7 +248,8 @@ function onContinue() {
 
 function showLobby() {
   cancelReveal();
-  mode = 'lobby'; view = null; pending = null; oppAway = false; busy = false; loggedRound = 0;
+  mode = 'lobby'; view = null; pending = null; oppAway = false; oppLeft = false; busy = false; loggedRound = 0;
+  rematch = { you: false, opponent: false };
   $('lobby').hidden = false;
   $('game').hidden = true;
   $('log').replaceChildren();
@@ -255,6 +273,12 @@ function showWaiting() {
   setStatus('Waiting for an opponent…');
   showEmptyTable();
   drawControls();
+}
+
+async function requestRematch() {
+  showError();
+  const res = await send('request_rematch');
+  if (!res.ok) showError(res.error);     // on success, rematch_status / game_started arrive
 }
 
 async function leaveRoom() {
@@ -337,7 +361,9 @@ socket.on('resume', (d) => {
   if (!d) { if (mode !== 'lobby') showLobby(); return; }
   enterGame(d.code);
   awayMs = d.graceMs;
-  oppAway = d.status === 'playing' && !d.opponentConnected;
+  oppAway = d.status !== 'waiting' && !d.opponentConnected;
+  oppLeft = false;
+  rematch = d.rematch ?? { you: false, opponent: false };
   if (d.status === 'waiting') {
     showWaiting();
   } else if (d.last) {
@@ -349,7 +375,23 @@ socket.on('resume', (d) => {
   }
 });
 
-socket.on('game_started', (v) => { view = v; oppAway = false; loggedRound = 0; renderTurn(); });
+socket.on('game_started', (v) => {
+  view = v;
+  oppAway = false;
+  oppLeft = false;
+  rematch = { you: false, opponent: false };
+  loggedRound = 0;
+  $('log').replaceChildren();            // a new game starts with an empty log
+  renderTurn();
+});
+
+socket.on('rematch_status', (r) => { rematch = r; drawControls(); });
+
+// The server deleted my room because nobody did anything for a long time
+socket.on('room_expired', () => {
+  showLobby();
+  showError('That room was closed because it was inactive for too long.');
+});
 
 socket.on('round_result', ({ result, winner, view: next }) => showReveal(result, winner, next));
 
@@ -361,7 +403,12 @@ socket.on('opponent_status', ({ connected, graceMs }) => {
 
 socket.on('opponent_left', () => {
   settleNow();                       // let a reveal in progress finish first
-  if (mode === 'over') { $('log').prepend(el('li', 'Opponent left the room.')); return; }
+  if (mode === 'over') {                 // game already finished: keep the result, drop the rematch option
+    oppLeft = true;
+    oppAway = false;
+    drawControls();
+    return;
+  }
   mode = 'ended';
   oppAway = false;
   setStatus('Opponent left the game.');

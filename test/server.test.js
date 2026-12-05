@@ -13,8 +13,8 @@ const card = (id, pace) => ({
 const deck = Array.from({ length: 20 }, (_, i) => card(i + 1, 10 + i * 4));
 
 // Real server on a random free port. graceMs is short so expiry tests are fast.
-async function setup({ graceMs = 150 } = {}) {
-  const server = createServer({ cards: deck, perPlayer: 3, maxRounds: 10, graceMs });
+async function setup({ graceMs = 150, ...extra } = {}) {
+  const server = createServer({ cards: deck, perPlayer: 3, maxRounds: 10, graceMs, ...extra });
   await new Promise((resolve) => server.httpServer.listen(0, resolve));
   const url = `http://localhost:${server.httpServer.address().port}`;
   const clients = [];
@@ -49,7 +49,7 @@ async function setup({ graceMs = 150 } = {}) {
     clients.forEach((c) => c.disconnect());
     await server.close();
   };
-  return { ...server, client, ask, startedGame, cleanup };
+  return { ...server, url, client, ask, startedGame, cleanup };
 }
 
 test('two players can create, join and both get a personal view', async () => {
@@ -258,6 +258,182 @@ test('leaving a room is immediate and frees the player to start a new one', asyn
     await left;
     assert.equal(s.rooms.rooms.size, 0);
     assert.equal((await s.ask(a, 'create_room')).ok, true);
+  } finally {
+    await s.cleanup();
+  }
+});
+
+// ---- share link / QR ----
+
+test('GET /qr/<code>.svg returns an SVG for a valid room code, in any letter case', async () => {
+  const s = await setup();
+  try {
+    const res = await fetch(`${s.url}/qr/K7QF.svg`);
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get('content-type'), /image\/svg\+xml/);
+    const svg = await res.text();
+    assert.match(svg, /^<svg /);
+
+    const lower = await fetch(`${s.url}/qr/k7qf.svg`);
+    assert.equal(await lower.text(), svg);
+  } finally {
+    await s.cleanup();
+  }
+});
+
+test('GET /qr rejects anything that is not a room code', async () => {
+  const s = await setup();
+  try {
+    for (const bad of ['ABC', 'ABCDE', 'AB0D', 'hello']) {
+      const res = await fetch(`${s.url}/qr/${bad}.svg`);
+      assert.equal(res.status, 400, `${bad} should be rejected`);
+    }
+  } finally {
+    await s.cleanup();
+  }
+});
+
+test('the QR address follows PUBLIC_URL when it is configured', async () => {
+  const plain = await setup();
+  const configured = await setup({ publicUrl: 'https://duel.example.com' });
+  try {
+    const a = await (await fetch(`${plain.url}/qr/K7QF.svg`)).text();
+    const b = await (await fetch(`${configured.url}/qr/K7QF.svg`)).text();
+    assert.notEqual(a, b); // different address inside the code, so a different picture
+  } finally {
+    await plain.cleanup();
+    await configured.cleanup();
+  }
+});
+
+// ---- rematch ----
+
+// A started game that ends after ONE round (maxRounds: 1), then returns both players
+async function finishedGame(s) {
+  const { a, b, code } = await s.startedGame();
+  const gotA = once(a, 'round_result');
+  const gotB = once(b, 'round_result');
+  assert.equal((await s.ask(a, 'play_stat', { stat: 'pace' })).ok, true);
+  const [[ra]] = await Promise.all([gotA, gotB]);
+  assert.notEqual(ra.winner, null, 'game should be over after one round');
+  return { a, b, code };
+}
+
+test('a rematch cannot be requested while the game is still running', async () => {
+  const s = await setup();
+  try {
+    const { a } = await s.startedGame();
+    assert.deepEqual(await s.ask(a, 'request_rematch'), { ok: false, error: 'The game is not over yet' });
+  } finally {
+    await s.cleanup();
+  }
+});
+
+test('both players must ask: each sees the other\'s request, then a fresh game starts', async () => {
+  const s = await setup({ maxRounds: 1 });
+  try {
+    const { a, b } = await finishedGame(s);
+
+    const statusA = once(a, 'rematch_status');
+    const statusB = once(b, 'rematch_status');
+    assert.equal((await s.ask(a, 'request_rematch')).ok, true);
+    assert.deepEqual((await statusA)[0], { you: true, opponent: false });
+    assert.deepEqual((await statusB)[0], { you: false, opponent: true });
+
+    const startA = once(a, 'game_started');
+    const startB = once(b, 'game_started');
+    assert.equal((await s.ask(b, 'request_rematch')).ok, true);
+    const [[viewA], [viewB]] = await Promise.all([startA, startB]);
+
+    assert.equal(viewA.round, 0);
+    assert.deepEqual(viewA.counts, { you: 3, opponent: 3 });
+    assert.equal(viewA.turn, 'B');            // the starter alternates: B goes first in game 2
+    assert.equal(viewB.turn, 'B');
+    assert.equal(viewA.you, 'A');
+    assert.equal(viewB.you, 'B');
+  } finally {
+    await s.cleanup();
+  }
+});
+
+test('the rematch is a real, playable game', async () => {
+  const s = await setup({ maxRounds: 1 });
+  try {
+    const { a, b } = await finishedGame(s);
+    const startB = once(b, 'game_started');
+    await s.ask(a, 'request_rematch');
+    await s.ask(b, 'request_rematch');
+    await startB;
+
+    // B starts game 2, so A is refused and B is accepted
+    assert.deepEqual(await s.ask(a, 'play_stat', { stat: 'pace' }), { ok: false, error: 'Not your turn' });
+    const got = once(a, 'round_result');
+    assert.equal((await s.ask(b, 'play_stat', { stat: 'pace' })).ok, true);
+    assert.equal((await got)[0].result.round, 1);
+  } finally {
+    await s.cleanup();
+  }
+});
+
+test('no rematch with an opponent who has left', async () => {
+  const s = await setup({ maxRounds: 1 });
+  try {
+    const { a, b } = await finishedGame(s);
+    const left = once(b, 'opponent_left');
+    await s.ask(a, 'leave_room');
+    await left;
+    assert.deepEqual(await s.ask(b, 'request_rematch'), { ok: false, error: 'You are not in a room' });
+  } finally {
+    await s.cleanup();
+  }
+});
+
+test('refreshing on the final screen keeps the result and the rematch request', async () => {
+  const s = await setup({ maxRounds: 1, graceMs: 2000 });
+  try {
+    const { a, b } = await finishedGame(s);
+    await s.ask(b, 'request_rematch');
+
+    a.disconnect();
+    await sleep(50);
+    const a2 = await s.client(a.token);
+    assert.equal(a2.resume.status, 'finished');
+    assert.notEqual(a2.resume.last.winner, null);
+    assert.deepEqual(a2.resume.rematch, { you: false, opponent: true });
+  } finally {
+    await s.cleanup();
+  }
+});
+
+// ---- idle room cleanup ----
+
+test('an abandoned room is deleted and its players are told', async () => {
+  const s = await setup({ roomTtlMs: 80, sweepMs: 25 });
+  try {
+    const a = await s.client();
+    await s.ask(a, 'create_room');
+    const expired = once(a, 'room_expired');
+    await expired;
+    assert.equal(s.rooms.rooms.size, 0);
+    assert.equal((await s.ask(a, 'create_room')).ok, true); // free to start again
+  } finally {
+    await s.cleanup();
+  }
+});
+
+test('an active game is not swept while players keep playing', async () => {
+  const s = await setup({ roomTtlMs: 300, sweepMs: 25, maxRounds: 100 });
+  try {
+    const { a, b } = await s.startedGame();
+    let expired = false;
+    a.on('room_expired', () => { expired = true; });
+    for (let i = 0; i < 5; i++) {
+      await sleep(120);                       // total 600ms, longer than the 300ms limit...
+      const turn = s.rooms.rooms.values().next().value.state.turn;
+      await s.ask(turn === 'A' ? a : b, 'play_stat', { stat: 'pace' }); // ...but every move resets the clock
+    }
+    assert.equal(expired, false);
+    assert.equal(s.rooms.rooms.size, 1);
   } finally {
     await s.cleanup();
   }

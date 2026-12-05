@@ -78,7 +78,7 @@ test('leave removes the room and names the opponent to notify', () => {
 test('a disconnect keeps the room and marks only that seat as away', () => {
   const { m, room } = setup([card(1, 90), card(2, 1)], [card(3, 10), card(4, 1)]);
   const info = m.disconnect('p2');
-  assert.deepEqual(info, { removed: false, opponentId: 'p1' });
+  assert.deepEqual(info, { opponentId: 'p1' });
   assert.equal(m.rooms.size, 1);
   assert.deepEqual(room.connected, { A: true, B: false });
 });
@@ -107,17 +107,19 @@ test('a stranger has nothing to reconnect to', () => {
   assert.equal(m.disconnect('nobody'), null);
 });
 
-test('a finished game is removed immediately on disconnect', () => {
-  const { m } = setup([card(1, 90)], [card(2, 10)]);
+test('a finished room also waits for a returning player (they may want a rematch)', () => {
+  const { m, room } = setup([card(1, 90)], [card(2, 10)]);
   m.play('p1', 'pace');
-  assert.deepEqual(m.disconnect('p2'), { removed: true, opponentId: null });
-  assert.equal(m.rooms.size, 0);
+  assert.equal(room.status, 'finished');
+  assert.deepEqual(m.disconnect('p2'), { opponentId: 'p1' });
+  assert.equal(m.rooms.size, 1);
+  assert.equal(m.reconnect('p2'), room);
 });
 
 test('a waiting room survives its owner disconnecting (refresh while waiting)', () => {
   const m = newManager();
   const room = m.createRoom('p1');
-  assert.deepEqual(m.disconnect('p1'), { removed: false, opponentId: null });
+  assert.deepEqual(m.disconnect('p1'), { opponentId: null });
   assert.equal(m.reconnect('p1'), room);
 });
 
@@ -142,4 +144,135 @@ test('resume for a waiting room has no view yet', () => {
   const r = m.resumeFor(room, 'p1');
   assert.equal(r.status, 'waiting');
   assert.equal(r.view, null);
+});
+
+// ---- rematch ----
+
+// A finished game: A holds the only card and wins the first round
+function finishedGame() {
+  const { m, room } = setup([card(1, 90)], [card(2, 10)]);
+  m.play('p1', 'pace');
+  return { m, room };
+}
+
+test('a rematch cannot be requested before the game is over', () => {
+  const { m } = setup([card(1, 90), card(2, 1)], [card(3, 10), card(4, 1)]);
+  assert.throws(() => m.requestRematch('p1'), /not over yet/);
+  assert.throws(() => m.requestRematch('nobody'), /not in a room/);
+});
+
+test('one request is recorded, and the game starts only when both players ask', () => {
+  const { m, room } = finishedGame();
+  const first = m.requestRematch('p1');
+  assert.equal(first.started, false);
+  assert.equal(room.status, 'finished');
+  assert.deepEqual(m.rematchFor(room, 'A'), { you: true, opponent: false });
+  assert.deepEqual(m.rematchFor(room, 'B'), { you: false, opponent: true });
+
+  const second = m.requestRematch('p2');
+  assert.equal(second.started, true);
+  assert.equal(room.status, 'playing');
+});
+
+test('asking twice does not start the game by itself', () => {
+  const { m, room } = finishedGame();
+  m.requestRematch('p1');
+  assert.equal(m.requestRematch('p1').started, false);
+  assert.equal(room.status, 'finished');
+});
+
+test('a rematch deals a fresh game and clears the old result', () => {
+  const { m, room } = finishedGame();
+  m.requestRematch('p1');
+  m.requestRematch('p2');
+  assert.equal(room.state.round, 0);
+  assert.equal(room.state.hands.A.length, 3);
+  assert.equal(room.state.hands.B.length, 3);
+  assert.equal(room.last, null);
+  assert.deepEqual(room.rematch, { A: false, B: false });
+});
+
+test('the player who starts alternates every game', () => {
+  const { m, room } = finishedGame();
+  assert.equal(room.games, 1); // game 1 was started by A
+  m.requestRematch('p1'); m.requestRematch('p2');
+  assert.equal(room.state.turn, 'B'); // game 2
+  room.status = 'finished';
+  m.requestRematch('p2'); m.requestRematch('p1');
+  assert.equal(room.state.turn, 'A'); // game 3
+});
+
+test('the rematch can be played like any game', () => {
+  const { m, room } = finishedGame();
+  m.requestRematch('p1'); m.requestRematch('p2');
+  room.state.hands = { A: [card(1, 10), card(5, 1)], B: [card(2, 90), card(6, 1)] };
+  const { result } = m.play('p2', 'pace'); // B starts game 2
+  assert.equal(result.winner, 'B');
+});
+
+test('resume tells a returning player who has asked for a rematch', () => {
+  const { m, room } = finishedGame();
+  m.requestRematch('p2');
+  assert.deepEqual(m.resumeFor(room, 'p1').rematch, { you: false, opponent: true });
+  assert.equal(m.resumeFor(room, 'p1').status, 'finished');
+});
+
+// ---- cleaning up idle rooms ----
+
+function withClock(ttlMs = 1000) {
+  const time = { now: 0 };
+  const m = new RoomManager({ cards: deck, perPlayer: 3, maxRounds: 10, ttlMs, clock: () => time.now });
+  return { m, time };
+}
+
+test('sweep removes only rooms idle for longer than the limit', () => {
+  const { m, time } = withClock(1000);
+  m.createRoom('old1');
+  time.now = 900;
+  m.createRoom('new1');
+  time.now = 1500; // old room idle 1500 (stale), new room idle 600 (fine)
+  const removed = m.sweep();
+  assert.equal(removed.length, 1);
+  assert.deepEqual(removed[0].players, ['old1']);
+  assert.equal(m.rooms.size, 1);
+  assert.equal(m.roomOf('old1'), null);
+  assert.ok(m.roomOf('new1'));
+});
+
+test('swept players are free to start a new room', () => {
+  const { m, time } = withClock(1000);
+  m.createRoom('p1');
+  time.now = 5000;
+  m.sweep();
+  m.createRoom('p1'); // would throw "already in a room" if the lookup table kept the old entry
+  assert.equal(m.rooms.size, 1);
+});
+
+test('sweep returns both players of a stale game', () => {
+  const { m, time } = withClock(1000);
+  const created = m.createRoom('p1');
+  m.joinRoom(created.code, 'p2');
+  time.now = 5000;
+  assert.deepEqual(m.sweep()[0].players.sort(), ['p1', 'p2']);
+});
+
+test('playing a round, rematching or reconnecting counts as activity', () => {
+  const { m, time } = withClock(1000);
+  const created = m.createRoom('p1');
+  const room = m.joinRoom(created.code, 'p2');
+  room.state = { hands: { A: [card(1, 90), card(2, 1)], B: [card(3, 10), card(4, 1)] }, turn: 'A', round: 0, maxRounds: 10 };
+
+  time.now = 800;
+  m.play('p1', 'pace');
+  time.now = 1500; // 700 since the move: not stale
+  assert.equal(m.sweep().length, 0);
+
+  m.disconnect('p2');
+  time.now = 2200;
+  m.reconnect('p2'); // coming back refreshes the clock
+  time.now = 3000;
+  assert.equal(m.sweep().length, 0);
+
+  time.now = 3300; // 1100 idle now
+  assert.equal(m.sweep().length, 1);
 });
