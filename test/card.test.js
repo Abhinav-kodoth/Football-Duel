@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  STAT_META, tierOf, initials, outcomeFor, opposite, describeRound, canPick, statLabel,
+  STAT_META, tierOf, initials, outcomeFor, opposite, describeRound, canPick, statLabel, botName,
 } from '../public/js/card.js';
 import { STATS } from '../src/game/logic.js';
 
@@ -60,4 +60,11 @@ test('stats are tappable only when it is my turn and everything is healthy', () 
   assert.equal(canPick({ ...ready, mode: 'reveal' }), false);                // looking at a result
   assert.equal(canPick({ ...ready, mode: 'over' }), false);
   assert.equal(canPick({ ...ready, view: null }), false);
+});
+
+test('bot names for the screen', () => {
+  assert.equal(botName('rookie'), 'Rookie Bot');
+  assert.equal(botName('pro'), 'Pro Bot');
+  assert.equal(botName('legend'), 'Legend Bot');
+  assert.equal(botName('mystery'), 'Bot');
 });

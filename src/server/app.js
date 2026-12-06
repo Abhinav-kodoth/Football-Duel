@@ -9,6 +9,7 @@ import { joinUrl, qrSvg } from './qr.js';
 export function createServer(options) {
   const graceMs = options.graceMs ?? 30_000;   // how long a dropped player has to come back
   const sweepMs = options.sweepMs ?? 60_000;   // how often to look for abandoned rooms
+  const [thinkMin, thinkMax] = options.botThinkMs ?? [900, 1900];  // the bot "thinks" this long (ms) before moving
   const rooms = new RoomManager({ ...options, ttlMs: options.roomTtlMs });
 
   const app = express();
@@ -30,6 +31,7 @@ export function createServer(options) {
 
   const connections = new Map(); // playerId -> Set of that player's live socket ids
   const timers = new Map();      // playerId -> pending "give up waiting" timer
+  const botTimers = new Map();   // roomCode -> the bot's pending move (one per room, at most)
 
   const reply = (ack, fn) => {
     const send = typeof ack === 'function' ? ack : () => {};
@@ -46,13 +48,51 @@ export function createServer(options) {
   const giveUp = (playerId) => {
     timers.delete(playerId);
     const left = rooms.leave(playerId);
+    if (left) stopBot(left.code);
     if (left?.opponentId) io.to(left.opponentId).emit('opponent_left');
+  };
+
+  // ---- the bot's side of the server ----
+
+  // Seats that have a real person behind them (a bot seat has no connection to send to)
+  const humanSeats = (room) => ['A', 'B'].filter((seat) => room.players[seat] && room.players[seat] !== room.bot?.id);
+
+  // Tell everyone the result of a round. The result holds both cards: that is the reveal.
+  // The view is personal to each player.
+  const broadcastRound = (room, result, winner) => {
+    for (const seat of humanSeats(room)) {
+      io.to(room.players[seat]).emit('round_result', { result, winner, view: rooms.viewFor(room, seat) });
+    }
+  };
+
+  const stopBot = (code) => {
+    clearTimeout(botTimers.get(code));
+    botTimers.delete(code);
+  };
+
+  // If it is the bot's move and nothing is in the way, schedule it after a short "thinking" pause.
+  // Safe to call as often as we like: it does nothing unless a move is due and none is scheduled yet.
+  const kickBot = (room) => {
+    if (!rooms.botShouldMove(room) || botTimers.has(room.code)) return;
+    const delay = thinkMin + Math.random() * (thinkMax - thinkMin);
+    const handle = setTimeout(() => {
+      botTimers.delete(room.code);
+      try {
+        const move = rooms.botMove(room.code);      // re-checks everything: the world may have changed
+        if (move) broadcastRound(move.room, move.result, move.winner);
+      } catch (err) {
+        if (!(err instanceof GameError)) console.error(err);
+      }
+    }, delay);
+    handle.unref();
+    botTimers.set(room.code, handle);
   };
 
   // Housekeeping: every so often, delete rooms nobody has touched for a long time
   // (an idle tab left open can keep a socket alive forever, so "disconnected" is not enough).
   const sweepTimer = setInterval(() => {
-    for (const { players } of rooms.sweep()) {
+    for (const { code, players } of rooms.sweep()) {
+      stopBot(code);
       for (const id of players) {
         clearTimeout(timers.get(id));          // no point waiting for someone whose room is gone
         timers.delete(id);
@@ -91,6 +131,7 @@ export function createServer(options) {
     if (room) {
       const opponent = rooms.opponentOf(room, playerId);
       if (opponent) io.to(opponent).emit('opponent_status', { connected: true });
+      kickBot(room);                 // a paused bot game can carry on now that the human is back
     }
 
     socket.on('create_room', (_payload, ack) =>
@@ -102,22 +143,32 @@ export function createServer(options) {
     socket.on('join_room', (payload, ack) =>
       reply(ack, () => {
         const joined = rooms.joinRoom(payload?.code, playerId);
-        for (const seat of ['A', 'B']) {
+        for (const seat of humanSeats(joined)) {
           io.to(joined.players[seat]).emit('game_started', rooms.viewFor(joined, seat));
         }
         return { code: joined.code, seat: 'B' };
       }));
 
+    // Solo game against the server-controlled bot
+    socket.on('create_bot_room', (payload, ack) =>
+      reply(ack, () => {
+        const created = rooms.createBotRoom(playerId, payload?.level);
+        io.to(playerId).emit('game_started', rooms.viewFor(created, 'A'));
+        return { code: created.code, seat: 'A', level: created.bot.level };
+      }));
+
+    // The human pressed Continue: they have read the last result, so the bot may move on
+    socket.on('ready', (_payload, ack) =>
+      reply(ack, () => {
+        const current = rooms.ready(playerId);
+        if (current) kickBot(current);
+        return {};
+      }));
+
     socket.on('play_stat', (payload, ack) =>
       reply(ack, () => {
         const { room: played, result, winner } = rooms.play(playerId, payload?.stat);
-        for (const seat of ['A', 'B']) {
-          io.to(played.players[seat]).emit('round_result', {
-            result,
-            winner,
-            view: rooms.viewFor(played, seat),
-          });
-        }
+        broadcastRound(played, result, winner);
         return {};
       }));
 
@@ -125,11 +176,12 @@ export function createServer(options) {
     socket.on('request_rematch', (_payload, ack) =>
       reply(ack, () => {
         const { room: current, started } = rooms.requestRematch(playerId);
-        for (const seat of ['A', 'B']) {
+        for (const seat of humanSeats(current)) {
           const to = current.players[seat];
           if (started) io.to(to).emit('game_started', rooms.viewFor(current, seat));
           else io.to(to).emit('rematch_status', rooms.rematchFor(current, seat));
         }
+        if (started) kickBot(current);   // the starter alternates, so the bot may open game 2
         return {};
       }));
 
@@ -137,6 +189,7 @@ export function createServer(options) {
     socket.on('leave_room', (_payload, ack) =>
       reply(ack, () => {
         const left = rooms.leave(playerId);
+        if (left) stopBot(left.code);
         if (left?.opponentId) io.to(left.opponentId).emit('opponent_left');
         return {};
       }));
@@ -159,6 +212,8 @@ export function createServer(options) {
     new Promise((resolve) => {
       timers.forEach(clearTimeout);
       timers.clear();
+      botTimers.forEach(clearTimeout);
+      botTimers.clear();
       clearInterval(sweepTimer);
       io.close(resolve);
     });

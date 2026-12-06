@@ -217,6 +217,16 @@ input:focus { border-color: var(--accent); box-shadow: 0 0 0 4px rgba(61, 242, 1
   .lobby-grid { grid-template-columns: 1fr 1fr; }
   .lobby-grid > div + div { border-top: 0; border-left: 1px solid var(--line); }
 }
+/* solo play: a centred row of three difficulty buttons under the two lobby columns */
+.solo {
+  display: flex; flex-direction: column; align-items: center; gap: .7rem;
+  padding: 1.25rem 1rem .25rem; border-top: 1px solid var(--line);
+}
+.level-row { display: grid; grid-template-columns: repeat(3, minmax(0, 11.5rem)); justify-content: center; gap: .6rem; width: 100%; }
+.level-row button { min-height: 3.4rem; line-height: 1.2; padding-left: .6rem; padding-right: .6rem; }
+.level-row small { display: block; font-size: .72rem; font-weight: 500; opacity: .7; }
+@media (max-width: 560px) { .level-row { grid-template-columns: minmax(0, 16rem); } }   /* phones: one centred column */
+
 #error { min-height: 1.4rem; margin: 1rem 0 0; color: #ff8a7a; font-weight: 700; }
 
 /* ---------- game header: [ room | round | leave ], round exactly centred ---------- */

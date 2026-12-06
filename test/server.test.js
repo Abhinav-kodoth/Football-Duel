@@ -438,3 +438,183 @@ test('an active game is not swept while players keep playing', async () => {
     await s.cleanup();
   }
 });
+
+// ---- playing against the bot ----
+
+// Human starts a solo game. botThinkMs is short so tests stay fast.
+async function botGame(s, level = 'pro') {
+  const a = await s.client();
+  const started = once(a, 'game_started');
+  const res = await s.ask(a, 'create_bot_room', { level });
+  const [view] = await started;
+  return { a, res, view, room: s.rooms.rooms.get(res.code) };
+}
+
+// make the human's top card certain to beat the bot's (so the human keeps the turn)
+const rigHumanWin = (room) => {
+  room.state.hands.A[0] = { id: 9000 + room.state.round, name: 'Rigged-high', stats: { pace: 99, shooting: 99, passing: 99, dribbling: 99, defending: 99, physical: 99 } };
+  room.state.hands.B[0] = { id: 9500 + room.state.round, name: 'Rigged-low', stats: { pace: 1, shooting: 1, passing: 1, dribbling: 1, defending: 1, physical: 1 } };
+};
+
+test('a solo game starts at once, tells the page it is a bot game, and hides the bot\'s cards', async () => {
+  const s = await setup({ botThinkMs: [30, 30] });
+  try {
+    const { res, view, room } = await botGame(s, 'legend');
+    assert.equal(res.ok, true);
+    assert.equal(res.seat, 'A');
+    assert.equal(res.level, 'legend');
+    assert.match(res.code, /^[A-Z2-9]{4}$/);
+    assert.equal(view.vsBot, 'legend');
+    assert.equal(view.turn, 'A');
+    assert.deepEqual(view.counts, { you: 3, opponent: 3 });
+    for (const c of room.state.hands.B) assert.ok(!JSON.stringify(view).includes(`"${c.name}"`), 'bot card leaked');
+  } finally {
+    await s.cleanup();
+  }
+});
+
+test('bad difficulty is refused, and a stranger cannot join a solo room', async () => {
+  const s = await setup();
+  try {
+    const a = await s.client();
+    assert.deepEqual(await s.ask(a, 'create_bot_room', { level: 'god' }), { ok: false, error: 'Unknown difficulty' });
+    assert.equal(s.rooms.rooms.size, 0);
+
+    const { res } = await botGame(s);
+    const stranger = await s.client();
+    assert.deepEqual(await s.ask(stranger, 'join_room', { code: res.code }), { ok: false, error: 'Room is full' });
+  } finally {
+    await s.cleanup();
+  }
+});
+
+test('the bot waits until the human presses Continue, then attacks after its thinking pause', async () => {
+  const s = await setup({ botThinkMs: [30, 30], maxRounds: 100 });
+  try {
+    const { a, room } = await botGame(s);
+    rigHumanWin(room);
+    const first = once(a, 'round_result');
+    assert.equal((await s.ask(a, 'play_stat', { stat: 'pace' })).ok, true);
+    await first;                                            // human has a result on screen
+
+    room.state.turn = 'B';                                  // pretend the bot now holds the turn
+    let moved = false;
+    a.on('round_result', () => { moved = true; });
+    await sleep(200);
+    assert.equal(moved, false, 'the bot must not play before the human has read the result');
+
+    const botRound = once(a, 'round_result');
+    assert.equal((await s.ask(a, 'ready')).ok, true);       // human pressed Continue
+    const [payload] = await botRound;
+    assert.equal(payload.result.attacker, 'B');
+    assert.equal(payload.result.round, 2);
+    assert.equal(payload.view.you, 'A');
+    assert.equal(room.awaitingReady, true);                 // and it waits again for the next Continue
+  } finally {
+    await s.cleanup();
+  }
+});
+
+test('the bot never plays out of turn', async () => {
+  const s = await setup({ botThinkMs: [20, 20], maxRounds: 100 });
+  try {
+    const { a, room } = await botGame(s);
+    rigHumanWin(room);                                      // human wins and keeps the turn
+    await s.ask(a, 'play_stat', { stat: 'pace' });
+    let extra = 0;
+    a.on('round_result', () => { extra++; });
+    await s.ask(a, 'ready');
+    await sleep(200);
+    assert.equal(extra, 0);
+    assert.equal(room.state.round, 1);
+  } finally {
+    await s.cleanup();
+  }
+});
+
+test('the game pauses while the human is away, and the bot carries on when they return', async () => {
+  const s = await setup({ botThinkMs: [150, 150], maxRounds: 100, graceMs: 3000 });
+  try {
+    const { a, room } = await botGame(s);
+    const token = a.token;
+    rigHumanWin(room);
+    await s.ask(a, 'play_stat', { stat: 'pace' });
+    room.state.turn = 'B';
+    await s.ask(a, 'ready');                                // the bot starts "thinking"...
+    a.disconnect();                                         // ...and the human drops before it finishes
+    await sleep(350);
+    assert.equal(room.state.round, 1, 'the bot must not move while the human is away');
+
+    const a2 = await s.client(token);                       // same token: the human is back
+    assert.equal(a2.resume.status, 'playing');
+    const botRound = once(a2, 'round_result');
+    const [payload] = await botRound;
+    assert.equal(payload.result.attacker, 'B');
+  } finally {
+    await s.cleanup();
+  }
+});
+
+test('leaving cancels a bot move that was about to happen', async () => {
+  const s = await setup({ botThinkMs: [150, 150], maxRounds: 100 });
+  try {
+    const { a, room } = await botGame(s);
+    rigHumanWin(room);
+    await s.ask(a, 'play_stat', { stat: 'pace' });
+    room.state.turn = 'B';
+    await s.ask(a, 'ready');                                // bot is thinking
+    assert.equal((await s.ask(a, 'leave_room')).ok, true);
+    let moved = false;
+    a.on('round_result', () => { moved = true; });
+    await sleep(350);
+    assert.equal(moved, false);
+    assert.equal(s.rooms.rooms.size, 0);
+  } finally {
+    await s.cleanup();
+  }
+});
+
+test('Play again against the bot starts at once, and the bot opens the second game', async () => {
+  const s = await setup({ botThinkMs: [30, 30], maxRounds: 1 });
+  try {
+    const { a } = await botGame(s);
+    const over = once(a, 'round_result');
+    await s.ask(a, 'play_stat', { stat: 'pace' });
+    assert.notEqual((await over)[0].winner, null);
+
+    const second = once(a, 'game_started');
+    assert.equal((await s.ask(a, 'request_rematch')).ok, true);    // ONE request: the bot always agrees
+    const [view] = await second;
+    assert.equal(view.round, 0);
+    assert.equal(view.turn, 'B');                                   // starter alternates
+    assert.equal(view.vsBot, 'pro');
+
+    const botOpens = once(a, 'round_result');
+    const [payload] = await botOpens;                               // no click needed: the bot moves by itself
+    assert.equal(payload.result.attacker, 'B');
+  } finally {
+    await s.cleanup();
+  }
+});
+
+test('refreshing a solo game keeps the whole round log and the bot label', async () => {
+  const s = await setup({ botThinkMs: [30, 30], maxRounds: 100, graceMs: 3000 });
+  try {
+    const { a, room } = await botGame(s);
+    const token = a.token;
+    for (let i = 0; i < 3; i++) {
+      rigHumanWin(room);
+      await s.ask(a, 'play_stat', { stat: 'pace' });
+      await s.ask(a, 'ready');
+    }
+    a.disconnect();
+    await sleep(50);
+    const a2 = await s.client(token);
+    assert.equal(a2.resume.history.length, 3);
+    assert.deepEqual(a2.resume.history.map((r) => r.round), [1, 2, 3]);
+    assert.equal(a2.resume.view.vsBot, 'pro');
+    assert.equal(a2.resume.opponentConnected, true);
+  } finally {
+    await s.cleanup();
+  }
+});

@@ -1,4 +1,4 @@
-import { STAT_META, tierOf, initials, outcomeFor, opposite, describeRound, verdictText, canPick } from './card.js';
+import { STAT_META, tierOf, initials, outcomeFor, opposite, describeRound, verdictText, canPick, botName } from './card.js';
 
 // ======================================================================
 // Identity: a token kept in sessionStorage (survives a refresh of this tab).
@@ -21,6 +21,7 @@ let awayMs = 0;       // how long the server waits for them
 let busy = false;     // I tapped a stat and am waiting for the result
 let rematch = { you: false, opponent: false };  // who has asked to play again
 let oppLeft = false;  // my opponent has left the room for good
+let vsBot = null;     // 'rookie' | 'pro' | 'legend' when playing the bot, else null
 let loggedRound = 0;  // avoids logging the same round twice after a reconnect
 
 let revealTimer = null;   // the short delay between "flip starts" and "verdict shown"
@@ -49,6 +50,21 @@ const setStatus = (text, kind = '') => {
   s.textContent = text;
   s.className = `status ${kind}`.trim();
 };
+
+// Remember whether this is a bot game (the server tells us in every view) and label the opponent
+function noteView(v) {
+  vsBot = v?.vsBot ?? null;
+  const name = vsBot ? botName(vsBot) : 'Opponent';
+  $('oppName').textContent = name;
+  $('oppSlotLabel').textContent = name;
+}
+
+// Rebuild the round log from the server's history (so a refresh does not lose it)
+function rebuildLog(history, me) {
+  $('log').replaceChildren();
+  for (const result of history) $('log').prepend(el('li', describeRound(result, me)));
+  loggedRound = history.length ? history[history.length - 1].round : 0;
+}
 
 // ======================================================================
 // Building cards
@@ -176,7 +192,8 @@ function renderTurn() {
   busy = false;
   const myTurn = view.turn === view.you;
   drawScore(view, view.round + 1);
-  setStatus(myTurn ? 'Your turn: tap a stat on your card' : 'Opponent is choosing a stat…', myTurn ? 'go' : '');
+  const waiting = vsBot ? `${botName(vsBot)} is thinking…` : 'Opponent is choosing a stat…';
+  setStatus(myTurn ? 'Your turn: tap a stat on your card' : waiting, myTurn ? 'go' : '');
   $('mine').replaceChildren(makeFlip(view.myCard, { flipped: true, instant: true }));
   $('theirs').replaceChildren(makeFlip(null)); // face-down: nothing inside to find
   drawControls();
@@ -196,6 +213,7 @@ function showReveal(result, winner, next, { animate = true } = {}) {
   const me = next.you;
   const opp = me === 'A' ? 'B' : 'A';
   const mine = outcomeFor(result, me).kind;
+  noteView(next);
 
   busy = false;
   pending = next;
@@ -244,11 +262,13 @@ function showReveal(result, winner, next, { animate = true } = {}) {
 function onContinue() {
   view = pending;
   renderTurn();
+  socket.emit('ready');          // "I have read the result": in a bot game, this lets the bot move
 }
 
 function showLobby() {
   cancelReveal();
   mode = 'lobby'; view = null; pending = null; oppAway = false; oppLeft = false; busy = false; loggedRound = 0;
+  noteView(null);
   rematch = { you: false, opponent: false };
   $('lobby').hidden = false;
   $('game').hidden = true;
@@ -296,6 +316,16 @@ $('create').onclick = async () => {
   enterGame(res.code);
   showWaiting();
 };
+
+// Solo play: one button per difficulty
+document.querySelectorAll('.level-row button').forEach((b) => {
+  b.onclick = async () => {
+    showError();
+    const res = await send('create_bot_room', { level: b.dataset.level });
+    if (!res.ok) return showError(res.error);
+    enterGame(res.code);          // game_started has already arrived and drawn the first round
+  };
+});
 
 const joinRoom = async () => {
   showError();
@@ -364,6 +394,8 @@ socket.on('resume', (d) => {
   oppAway = d.status !== 'waiting' && !d.opponentConnected;
   oppLeft = false;
   rematch = d.rematch ?? { you: false, opponent: false };
+  if (d.view) noteView(d.view);
+  rebuildLog(d.history ?? [], d.seat);
   if (d.status === 'waiting') {
     showWaiting();
   } else if (d.last) {
@@ -377,6 +409,7 @@ socket.on('resume', (d) => {
 
 socket.on('game_started', (v) => {
   view = v;
+  noteView(v);
   oppAway = false;
   oppLeft = false;
   rematch = { you: false, opponent: false };

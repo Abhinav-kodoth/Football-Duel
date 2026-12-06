@@ -1,6 +1,7 @@
 import { randomInt } from 'node:crypto';
 import { createGame, playRound, getWinner, STATS } from '../game/logic.js';
 import { viewFor } from '../game/view.js';
+import { chooseStat, isValidLevel } from '../bot/strategies.js';
 
 // No 0/O or 1/I so codes are easy to read out loud
 const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -50,8 +51,10 @@ export class RoomManager {
   seatOf(room, playerId) {
     return room.players.A === playerId ? 'A' : 'B';
   }
+  // Who should be told about this player's comings and goings? A bot has no connection, so: nobody.
   opponentOf(room, playerId) {
-    return room.players[otherSeat(this.seatOf(room, playerId))];
+    const id = room.players[otherSeat(this.seatOf(room, playerId))];
+    return id === room.bot?.id ? null : id;
   }
   // Record that something real happened in this room (used by the idle cleanup)
   touch(room) {
@@ -73,6 +76,9 @@ export class RoomManager {
       last: null,                       // the most recent round result, kept so a returning player can see it
       games: 1,                         // how many games this room has played (decides who starts)
       rematch: noRematch(),             // who has asked to play again
+      history: [],                      // every revealed round of the current game (public information)
+      bot: null,                        // { seat, level, id } when seat B is played by the server
+      awaitingReady: false,             // bot rooms: has the human seen the last result yet?
       lastActive: this.clock(),
     };
     this.rooms.set(code, room);
@@ -95,14 +101,31 @@ export class RoomManager {
     return room;
   }
 
+  // A solo game: the human is seat A, the server plays seat B. The game starts immediately.
+  // The bot has no socket and no token; its id can never be mistaken for a player's.
+  createBotRoom(playerId, level = 'pro') {
+    if (!isValidLevel(level)) throw new GameError('Unknown difficulty');
+    const room = this.createRoom(playerId);
+    room.bot = { seat: 'B', level, id: `bot-${room.code}` };
+    room.players.B = room.bot.id;
+    room.connected.B = true;
+    room.state = createGame(this.cards, this.perPlayer, this.rng, this.maxRounds);
+    room.status = 'playing';
+    this.touch(room);
+    return room;
+  }
+
   // ---- gameplay ----
   play(playerId, stat) {
     const room = this.roomOf(playerId);
     if (!room) throw new GameError('You are not in a room');
+    return this.#playSeat(room, this.seatOf(room, playerId), stat);
+  }
+
+  // The one place a round is played, for humans and for the bot alike
+  #playSeat(room, seat, stat) {
     if (room.status !== 'playing') throw new GameError('Game is not in progress');
     if (!room.connected.A || !room.connected.B) throw new GameError('Opponent is disconnected');
-
-    const seat = this.seatOf(room, playerId);
     if (room.state.turn !== seat) throw new GameError('Not your turn');
     if (typeof stat !== 'string' || !STATS.includes(stat)) throw new GameError('Unknown stat');
 
@@ -110,9 +133,48 @@ export class RoomManager {
     room.state = state;
     const winner = getWinner(state); // 'A' | 'B' | 'draw' | null
     room.last = { result, winner };
+    room.history.push(result);
+    if (room.bot) room.awaitingReady = true;   // the human has a new result to read
     if (winner) room.status = 'finished';
     this.touch(room);
     return { room, result, winner };
+  }
+
+  // ---- the bot ----
+
+  // Is it the bot's move, and is everything ready for it? (The app asks this before scheduling.)
+  botShouldMove(room) {
+    return Boolean(
+      room.bot
+      && room.status === 'playing'
+      && room.state.turn === room.bot.seat
+      && !room.awaitingReady        // wait until the human has read the last result
+      && room.connected.A,          // ...and is actually there
+    );
+  }
+
+  // Let the bot take its turn. Returns the same { room, result, winner } as play(), or null.
+  botMove(code) {
+    const room = this.rooms.get(code);
+    if (!room || !this.botShouldMove(room)) return null;
+    const seat = room.bot.seat;
+    const stat = chooseStat({
+      level: room.bot.level,
+      view: viewFor(room.state, seat),   // its own view: the same thing a human would see
+      history: room.history,             // public: every revealed round
+      pool: this.cards,                  // public: the set of players that exist
+      rng: this.rng,
+    });
+    return this.#playSeat(room, seat, stat);
+  }
+
+  // The human has read the latest result and pressed Continue
+  ready(playerId) {
+    const room = this.roomOf(playerId);
+    if (!room?.bot) return null;
+    room.awaitingReady = false;
+    this.touch(room);
+    return room;
   }
 
   // A player asks to play again. The new game starts only when BOTH have asked.
@@ -122,6 +184,7 @@ export class RoomManager {
     if (room.status !== 'finished') throw new GameError('The game is not over yet');
 
     room.rematch[this.seatOf(room, playerId)] = true;
+    if (room.bot) room.rematch[room.bot.seat] = true;   // the bot is always up for another game
     this.touch(room);
     if (!(room.rematch.A && room.rematch.B)) return { room, started: false };
 
@@ -130,12 +193,14 @@ export class RoomManager {
     room.state = { ...createGame(this.cards, this.perPlayer, this.rng, this.maxRounds), turn: starter };
     room.status = 'playing';
     room.last = null;
+    room.history = [];
+    room.awaitingReady = false;
     room.rematch = noRematch();
     return { room, started: true };
   }
 
   viewFor(room, seat) {
-    return viewFor(room.state, seat);
+    return { ...viewFor(room.state, seat), vsBot: room.bot?.level ?? null };
   }
 
   rematchFor(room, seat) {
@@ -170,8 +235,9 @@ export class RoomManager {
       seat,
       status: room.status,
       opponentConnected: room.connected[otherSeat(seat)],
-      view: room.state ? viewFor(room.state, seat) : null,
+      view: room.state ? this.viewFor(room, seat) : null,
       last: room.last,
+      history: room.history,
       rematch: this.rematchFor(room, seat),
     };
   }
@@ -184,7 +250,7 @@ export class RoomManager {
     this.rooms.delete(code);
     for (const id of Object.values(room.players)) if (id) this.playerRoom.delete(id);
     const opponentId = room.players.A === playerId ? room.players.B : room.players.A;
-    return { code, opponentId };
+    return { code, opponentId: opponentId === room.bot?.id ? null : opponentId };
   }
 
   // Delete every room that has been idle for longer than ttlMs.
@@ -193,7 +259,7 @@ export class RoomManager {
     const now = this.clock();
     const stale = [...this.rooms.values()].filter((room) => now - room.lastActive > this.ttlMs);
     return stale.map((room) => {
-      const players = Object.values(room.players).filter(Boolean);
+      const players = Object.values(room.players).filter((id) => id && id !== room.bot?.id);
       this.rooms.delete(room.code);
       for (const id of players) this.playerRoom.delete(id);
       return { code: room.code, players };

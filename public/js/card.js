@@ -54,3 +54,7 @@ export function describeRound(result, me) {
 export function canPick({ mode, view, online, oppAway, busy }) {
   return mode === 'turn' && !!view && view.turn === view.you && online && !oppAway && !busy;
 }
+
+// How the opponent is labelled on screen when it is a bot
+const BOT_NAMES = { rookie: 'Rookie Bot', pro: 'Pro Bot', legend: 'Legend Bot' };
+export const botName = (level) => BOT_NAMES[level] ?? 'Bot';

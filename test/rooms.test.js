@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { RoomManager, GameError, generateCode } from '../src/server/rooms.js';
+import { isValidToken } from '../src/server/session.js';
 
 const card = (id, pace) => ({
   id,
@@ -275,4 +276,167 @@ test('playing a round, rematching or reconnecting counts as activity', () => {
 
   time.now = 3300; // 1100 idle now
   assert.equal(m.sweep().length, 1);
+});
+
+// ---- the bot ----
+
+
+// a deck with real variety, so the bot's choices mean something
+const variedDeck = Array.from({ length: 40 }, (_, i) => ({
+  id: i + 1, name: `V${i + 1}`,
+  stats: { pace: 20 + ((i * 7) % 70), shooting: 20 + ((i * 11) % 70), passing: 20 + ((i * 13) % 70),
+           dribbling: 20 + ((i * 17) % 70), defending: 20 + ((i * 19) % 70), physical: 20 + ((i * 23) % 70) },
+}));
+const botManager = (extra = {}) => new RoomManager({ cards: variedDeck, perPlayer: 3, maxRounds: 10, ...extra });
+
+test('a bot room starts immediately: human is seat A, the bot is seat B', () => {
+  const m = botManager();
+  const room = m.createBotRoom('human', 'pro');
+  assert.equal(room.status, 'playing');
+  assert.equal(room.players.A, 'human');
+  assert.equal(room.bot.seat, 'B');
+  assert.equal(room.bot.level, 'pro');
+  assert.deepEqual(room.connected, { A: true, B: true });
+  assert.equal(room.state.hands.A.length, 3);
+  assert.equal(room.state.hands.B.length, 3);
+});
+
+test('the bot has no player entry and its id can never pass as a session token', () => {
+  const m = botManager();
+  const room = m.createBotRoom('human');
+  assert.equal(m.playerRoom.has(room.bot.id), false);
+  assert.equal(isValidToken(room.bot.id), false);
+  assert.equal(room.bot.level, 'pro'); // default difficulty
+});
+
+test('bot room errors: unknown difficulty, and no room-hopping', () => {
+  const m = botManager();
+  assert.throws(() => m.createBotRoom('human', 'god'), /Unknown difficulty/);
+  assert.equal(m.rooms.size, 0);                     // nothing half-created
+  m.createBotRoom('human');
+  assert.throws(() => m.createBotRoom('human'), /already in a room/);
+});
+
+test('a stranger cannot join a bot room, even with the code', () => {
+  const m = botManager();
+  const room = m.createBotRoom('human');
+  assert.throws(() => m.joinRoom(room.code, 'stranger'), /full/);
+});
+
+test('the page is told it is a bot game, and the bot\'s cards never appear in the human\'s view', () => {
+  const m = botManager();
+  const room = m.createBotRoom('human', 'legend');
+  const view = m.viewFor(room, 'A');
+  assert.equal(view.vsBot, 'legend');
+  const json = JSON.stringify([view, m.resumeFor(room, 'human')]);
+  for (const c of room.state.hands.B) assert.ok(!json.includes(`"${c.name}"`), `bot card ${c.name} leaked`);
+  assert.equal(m.viewFor(setup([card(1, 1)], [card(2, 2)]).room, 'A').vsBot, null); // a person-vs-person room says null
+});
+
+test('botShouldMove: only on the bot\'s turn, after the human is ready, while the human is present', () => {
+  const m = botManager();
+  const room = m.createBotRoom('human');
+  assert.equal(m.botShouldMove(room), false);              // human's turn (A starts game 1)
+  room.state.turn = 'B';
+  assert.equal(m.botShouldMove(room), true);
+  room.awaitingReady = true;
+  assert.equal(m.botShouldMove(room), false);              // human has not read the last result
+  room.awaitingReady = false;
+  m.disconnect('human');
+  assert.equal(m.botShouldMove(room), false);              // human is away: game is paused
+  m.reconnect('human');
+  assert.equal(m.botShouldMove(room), true);
+  room.status = 'finished';
+  assert.equal(m.botShouldMove(room), false);
+});
+
+test('botMove plays a legal round as seat B, records it, and then waits for the human', () => {
+  const m = botManager();
+  const room = m.createBotRoom('human', 'pro');
+  room.state.turn = 'B';
+  const move = m.botMove(room.code);
+  assert.equal(move.result.attacker, 'B');
+  assert.equal(room.state.round, 1);
+  assert.equal(room.history.length, 1);
+  assert.equal(room.awaitingReady, true);
+  assert.equal(m.botMove(room.code), null);                // nothing more until the human presses Continue
+});
+
+test('botMove does nothing when it is not the bot\'s move', () => {
+  const m = botManager();
+  const room = m.createBotRoom('human');
+  assert.equal(m.botMove(room.code), null);                // human's turn
+  assert.equal(m.botMove('NOPE'), null);                   // no such room
+  const pvp = setup([card(1, 5)], [card(2, 6)]);
+  assert.equal(pvp.m.botMove(pvp.room.code), null);        // person-vs-person rooms have no bot
+});
+
+test('the bot really plays its best stat (pro: judged against the whole pool)', () => {
+  const m = botManager();
+  const room = m.createBotRoom('human', 'pro');
+  room.state.turn = 'B';
+  // a card that is extreme in exactly one stat
+  room.state.hands.B[0] = { id: 999, name: 'Specialist', stats: { pace: 10, shooting: 10, passing: 10, dribbling: 99, defending: 10, physical: 10 } };
+  assert.equal(m.botMove(room.code).result.stat, 'dribbling');
+});
+
+test('a human move in a bot room means "you have a result to read"; ready() clears it', () => {
+  const m = botManager();
+  const room = m.createBotRoom('human');
+  assert.equal(room.awaitingReady, false);
+  m.play('human', 'pace');
+  assert.equal(room.awaitingReady, true);
+  assert.equal(m.ready('human'), room);
+  assert.equal(room.awaitingReady, false);
+  assert.equal(m.ready('nobody'), null);
+  const pvp = setup([card(1, 5)], [card(2, 6)]);
+  assert.equal(pvp.m.ready('p1'), null);                   // no-op for person-vs-person rooms
+  assert.equal(pvp.room.awaitingReady, false);
+});
+
+test('nobody is notified about a bot: it has no connection', () => {
+  const m = botManager();
+  const room = m.createBotRoom('human');
+  assert.equal(m.opponentOf(room, 'human'), null);
+  assert.deepEqual(m.disconnect('human'), { opponentId: null });
+  m.reconnect('human');
+  assert.deepEqual(m.leave('human'), { code: room.code, opponentId: null });
+  assert.equal(m.rooms.size, 0);
+});
+
+test('a rematch against the bot starts at once, and the bot opens game 2', () => {
+  const m = botManager({ maxRounds: 1 });
+  const room = m.createBotRoom('human');
+  m.play('human', 'pace');
+  assert.equal(room.status, 'finished');
+  const { started } = m.requestRematch('human');          // one request is enough: the bot always agrees
+  assert.equal(started, true);
+  assert.equal(room.state.turn, 'B');                      // the starter alternates
+  assert.equal(room.history.length, 0);
+  assert.equal(room.awaitingReady, false);
+  assert.equal(m.botShouldMove(room), true);               // so the bot is due to move
+});
+
+test('idle cleanup of a bot room only reports the human', () => {
+  const time = { now: 0 };
+  const m = botManager({ ttlMs: 1000, clock: () => time.now });
+  m.createBotRoom('human');
+  time.now = 5000;
+  assert.deepEqual(m.sweep().map((r) => r.players), [['human']]);
+  assert.equal(m.rooms.size, 0);
+});
+
+// ---- round history (also what lets a refresh keep your log) ----
+
+test('history collects every round, is included when resuming, and resets for a new game', () => {
+  const { m, room } = setup([card(1, 90), card(2, 80), card(3, 70)], [card(4, 10), card(5, 20), card(6, 30)]);
+  m.play('p1', 'pace');
+  m.play('p1', 'pace');
+  assert.equal(room.history.length, 2);
+  assert.deepEqual(room.history.map((r) => r.round), [1, 2]);
+  assert.equal(m.resumeFor(room, 'p2').history.length, 2);
+  m.play('p1', 'pace');
+  assert.equal(room.status, 'finished');
+  m.requestRematch('p1'); m.requestRematch('p2');
+  assert.deepEqual(room.history, []);
 });

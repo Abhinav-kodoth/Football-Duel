@@ -8,9 +8,9 @@
 </head>
 <body>
   <main>
-    <h1> ⚔️ Football Duel ⚔️</h1>
+    <h1> Football Duel ⚔️</h1>
 
-    <section id="lobby" class="panel">
+    <section id="lobby" class="panel" >
       <p id="invite" role="status" hidden></p>
       <p class="tagline">Pick your best stat. Higher wins, and you take their card.</p>
       <div class="lobby-grid">
@@ -26,6 +26,15 @@
           </div>
         </div>
       </div>
+
+      <div class="solo">
+        <h2>Or play solo against the bot</h2>
+        <div class="level-row">
+          <button class="ghost" data-level="rookie">Rookie<small>picks at random</small></button>
+          <button class="ghost" data-level="pro">Pro<small>plays the odds</small></button>
+          <button class="ghost" data-level="legend">Legend<small>remembers every card</small></button>
+        </div>
+      </div>
     </section>
 
     <section id="game" hidden>
@@ -38,7 +47,7 @@
       <div class="scoreboard" aria-label="Card count">
         <div><span class="who">You</span><b id="youCount">0</b></div>
         <div class="vs">cards</div>
-        <div><b id="oppCount">0</b><span class="who">Opponent</span></div>
+        <div><b id="oppCount">0</b><span class="who" id="oppName">Opponent</span></div>
       </div>
 
       <p id="status" class="status" aria-live="polite"></p>
@@ -55,7 +64,7 @@
 
       <div class="table">
         <div class="slot"><div class="slot-label">Your card</div><div id="mine"></div></div>
-        <div class="slot"><div class="slot-label">Opponent</div><div id="theirs"></div></div>
+        <div class="slot"><div class="slot-label" id="oppSlotLabel">Opponent</div><div id="theirs"></div></div>
       </div>
 
       <div id="controls"></div>
