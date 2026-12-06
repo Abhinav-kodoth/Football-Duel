@@ -15,4 +15,4 @@ const publicUrl = process.env.PUBLIC_URL || undefined;
 
 const { httpServer } = createServer({ cards: loadCards(), perPlayer: 5, maxRounds: 10, graceMs, roomTtlMs, sweepMs, publicUrl });
 
-httpServer.listen(port, () => console.log(`Football Duel running at http://localhost:${port}`));
+httpServer.listen(port, '0.0.0.0',() => console.log(`Football Duel running at http://localhost:${port}`));
